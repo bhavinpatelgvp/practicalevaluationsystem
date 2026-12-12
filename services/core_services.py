@@ -25,6 +25,7 @@ from models.schema import (
     Role,
     Student,
     Subject,
+    SubjectHeaderConfig,
     Submission,
     User,
 )
@@ -102,9 +103,17 @@ def save_submission(db: Session, assignment_id: int, github_url: str, actor_id: 
             "Enter a valid GitHub URL (repository root or a direct file link like "
             "https://github.com/user/repo/blob/main/Solution.java)."
         )
-    assignment = db.scalar(select(Assignment).options(joinedload(Assignment.submission)).where(Assignment.id == assignment_id))
+    assignment = db.scalar(
+        select(Assignment)
+        .options(joinedload(Assignment.submission).joinedload(Submission.evaluation))
+        .where(Assignment.id == assignment_id)
+    )
     if not assignment:
         raise ValueError("Assignment not found.")
+    if assignment.status == "Evaluated" or (
+        assignment.submission is not None and assignment.submission.evaluation is not None
+    ):
+        raise ValueError("Cannot edit a submission that has already been graded.")
     if assignment.submission is None:
         submission = Submission(assignment=assignment, github_url=github_url.strip(), is_late=utc_now() > assignment.deadline, **fields)
         db.add(submission)
@@ -122,6 +131,35 @@ def save_submission(db: Session, assignment_id: int, github_url: str, actor_id: 
     return submission
 
 
+def delete_submission(db: Session, assignment_id: int, actor_id: int) -> None:
+    """Delete an ungraded submission for an assignment and revert status to Assigned."""
+    assignment = db.scalar(
+        select(Assignment)
+        .options(
+            joinedload(Assignment.student),
+            joinedload(Assignment.submission).joinedload(Submission.evaluation),
+        )
+        .where(Assignment.id == assignment_id)
+    )
+    if not assignment:
+        raise ValueError("Assignment not found.")
+    if assignment.student and assignment.student.user_id != actor_id:
+        raise ValueError("You can only delete your own submission.")
+    submission = assignment.submission
+    if submission is None:
+        raise ValueError("No submission found to delete.")
+    if submission.evaluation is not None or assignment.status == "Evaluated":
+        raise ValueError("Cannot delete a submission that has already been graded.")
+
+    submission_id = submission.id
+    github_url = submission.github_url
+    db.delete(submission)
+    assignment.submission = None
+    assignment.status = "Assigned"
+    audit(db, actor_id, "DELETE_SUBMISSION", "Assignment", assignment.id, f"Deleted submission {submission_id}: {github_url}")
+    db.commit()
+
+
 def grade_submission(db: Session, submission_id: int, evaluator_id: int, grade: str, remarks: str, suggestions: str) -> Evaluation:
     grade = grade.strip().upper()
     if grade not in VALID_GRADES:
@@ -136,6 +174,7 @@ def grade_submission(db: Session, submission_id: int, evaluator_id: int, grade: 
     evaluation.remarks = remarks
     evaluation.suggestions = suggestions
     evaluation.published = True
+    evaluation.evaluated_at = utc_now()
     submission.assignment.status = "Evaluated"
     audit(db, evaluator_id, "PUBLISH_EVALUATION", "Submission", submission.id, grade)
     db.commit()
@@ -694,6 +733,10 @@ def create_practical(
     learning_outcome: str = "",
     difficulty: str = "Medium",
 ) -> Practical:
+    if not title or not title.strip():
+        raise ValueError("Practical title is required.")
+    if submission_date is None:
+        raise ValueError("Submission due date is required.")
     grade = grade.strip().upper()
     if grade not in VALID_GRADES:
         raise ValueError("Grade must be one of A, B, C, D, E, or F.")
@@ -720,17 +763,85 @@ def update_practical(db: Session, practical_id: int, actor_id: int, **fields) ->
     practical = db.get(Practical, practical_id)
     if not practical:
         raise ValueError("Practical not found.")
-    # Submission date is intentionally immutable after creation once assignments exist.
-    for key in ("title", "description", "learning_outcome", "difficulty", "max_marks"):
+    if "subject_id" in fields and fields["subject_id"] != practical.subject_id:
+        raise ValueError("A practical cannot be moved to another subject after creation.")
+
+    if "title" in fields:
+        new_title = (fields["title"] or "").strip()
+        if not new_title:
+            raise ValueError("Practical title is required.")
+        practical.title = new_title
+
+    if "difficulty" in fields:
+        difficulty = (fields["difficulty"] or "").strip()
+        if difficulty not in {"Easy", "Medium", "Hard"}:
+            raise ValueError("Difficulty must be Easy, Medium, or Hard.")
+        practical.difficulty = difficulty
+
+    if "max_marks" in fields:
+        max_marks = int(fields["max_marks"])
+        if max_marks <= 0:
+            raise ValueError("Max marks must be greater than zero.")
+        practical.max_marks = max_marks
+
+    if "submission_days" in fields:
+        submission_days = int(fields["submission_days"])
+        if submission_days <= 0:
+            raise ValueError("Submission days must be greater than zero.")
+        practical.submission_days = submission_days
+
+    if "practical_number" in fields:
+        pnum = int(fields["practical_number"])
+        if pnum <= 0:
+            raise ValueError("Practical number must be at least 1.")
+        if pnum != practical.practical_number:
+            duplicate = db.scalar(
+                select(Practical.id).where(
+                    Practical.subject_id == practical.subject_id,
+                    Practical.practical_number == pnum,
+                    Practical.id != practical.id,
+                )
+            )
+            if duplicate is not None:
+                raise ValueError(f"Practical number P{pnum} already exists for this subject.")
+            practical.practical_number = pnum
+
+    for key in ("description", "learning_outcome", "unit_name", "practical_code", "assigned_date"):
         if key in fields:
             setattr(practical, key, fields[key])
+
     if "grade" in fields:
         grade = fields["grade"].strip().upper()
         if grade not in VALID_GRADES:
             raise ValueError("Grade must be one of A, B, C, D, E, or F.")
         practical.grade = grade
-    if "subject_id" in fields and fields["subject_id"] != practical.subject_id:
-        raise ValueError("A practical cannot be moved to another subject after creation.")
+
+    if "submission_date" in fields:
+        new_submission_date = fields["submission_date"]
+        if new_submission_date is None:
+            raise ValueError("Submission due date is required.")
+        practical.submission_date = new_submission_date
+        new_deadline = datetime.combine(new_submission_date, time.max)
+        assignments = list(
+            db.scalars(
+                select(Assignment)
+                .where(Assignment.practical_id == practical.id)
+                .options(joinedload(Assignment.submission).joinedload(Submission.evaluation))
+            )
+        )
+        for assignment in assignments:
+            assignment.deadline = new_deadline
+            if assignment.submission:
+                submitted_at = assignment.submission.submitted_at or utc_now()
+                is_late = submitted_at > new_deadline
+                assignment.submission.is_late = is_late
+                is_evaluated = (
+                    assignment.status == "Evaluated"
+                    or (assignment.submission.evaluation is not None and assignment.submission.evaluation.published)
+                )
+                if not is_evaluated:
+                    assignment.status = "Late" if is_late else "Submitted"
+
     audit(db, actor_id, "UPDATE_PRACTICAL", "Practical", practical.id, f"{practical.subject_id}:{practical.title}")
     db.commit()
     db.refresh(practical)
@@ -1131,3 +1242,177 @@ def faculty_practicals(db: Session, faculty_id: int, subject_id: int | None = No
     if subject_id:
         statement = statement.where(Practical.subject_id == subject_id)
     return list(db.scalars(statement))
+
+
+# ── Subject Header Config helpers ─────────────────────────────────────────────
+
+def get_or_create_subject_header_config(
+    db: Session,
+    subject_id: int,
+    faculty_user=None,
+) -> SubjectHeaderConfig:
+    """Return the header config for a subject, creating a default one if absent.
+
+    When creating a new config, pre-fills ``subject_teacher`` from *faculty_user*
+    and ``course_name`` / ``subject_title`` from the Subject relationship data.
+    """
+    cfg = db.scalar(select(SubjectHeaderConfig).where(SubjectHeaderConfig.subject_id == subject_id))
+    if cfg:
+        return cfg
+
+    subject: Subject | None = db.get(Subject, subject_id)
+    if not subject:
+        raise ValueError(f"Subject id={subject_id} not found.")
+
+    teacher_name = faculty_user.full_name if faculty_user else ""
+    dept_name = subject.department.name if subject.department else "Department of Computer Science"
+    prog_code = subject.program.code if subject.program else ""
+    course_name = f"{prog_code} Semester-{subject.semester}" if prog_code else f"Semester-{subject.semester}"
+
+    cfg = SubjectHeaderConfig(
+        subject_id=subject_id,
+        institution_name="Gujarat Vidyapith",
+        department_name=dept_name,
+        course_name=course_name,
+        academic_year="2026-27",
+        subject_teacher=teacher_name,
+        subject_title=subject.name,
+    )
+    db.add(cfg)
+    db.commit()
+    db.refresh(cfg)
+    return cfg
+
+
+def update_subject_header_config(
+    db: Session,
+    subject_id: int,
+    faculty_user=None,
+    **fields,
+) -> SubjectHeaderConfig:
+    """Update (or create) the header config for a subject.
+
+    Accepted keyword fields: ``institution_name``, ``department_name``,
+    ``course_name``, ``academic_year``, ``subject_teacher``, ``subject_title``.
+    """
+    cfg = get_or_create_subject_header_config(db, subject_id, faculty_user=faculty_user)
+    allowed = {
+        "institution_name", "department_name", "course_name",
+        "academic_year", "subject_teacher", "subject_title",
+        "signature_image_path",
+    }
+    for key, value in fields.items():
+        if key in allowed:
+            setattr(cfg, key, value)
+    db.commit()
+    db.refresh(cfg)
+    return cfg
+
+
+def get_student_subject_progress(
+    db: Session,
+    subject_id: int,
+    student_id: int | None = None,
+) -> list[dict]:
+    """Return per-student progress rows for a subject.
+
+    Each dict contains:
+    ``student_id``, ``enrollment_no``, ``full_name``,
+    ``total``, ``submitted``, ``graded``, ``pending``, ``completion_pct``.
+
+    If *student_id* is given, returns a single-element list for that student.
+    """
+    # Fetch all practicals for the subject
+    practicals = list(
+        db.scalars(select(Practical).where(Practical.subject_id == subject_id))
+    )
+    total = len(practicals)
+    if total == 0:
+        return []
+
+    # Fetch enrolled students via assignments (students who have at least one assignment
+    # for a practical in this subject) — this is how the system currently works.
+    subq = (
+        select(Assignment.student_id)
+        .join(Practical, Practical.id == Assignment.practical_id)
+        .where(Practical.subject_id == subject_id)
+        .distinct()
+    )
+    if student_id:
+        subq = subq.where(Assignment.student_id == student_id)
+
+    student_ids = list(db.scalars(subq))
+    if not student_ids:
+        return []
+
+    prac_ids = [p.id for p in practicals]
+
+    result = []
+    for sid in student_ids:
+        stu: Student | None = db.get(Student, sid)
+        if not stu:
+            continue
+
+        # Assignments for this student in this subject
+        asgns = list(
+            db.scalars(
+                select(Assignment)
+                .where(Assignment.student_id == sid, Assignment.practical_id.in_(prac_ids))
+                .options(joinedload(Assignment.submission).joinedload(Submission.evaluation))
+            )
+        )
+        submitted = sum(1 for a in asgns if a.submission)
+        graded = sum(
+            1 for a in asgns
+            if a.submission and a.submission.evaluation and a.submission.evaluation.published
+        )
+        pending = total - submitted
+        pct = round((submitted / total) * 100) if total else 0
+
+        result.append(
+            {
+                "student_id":     sid,
+                "enrollment_no":  stu.enrollment_no,
+                "full_name":      stu.user.full_name if stu.user else "-",
+                "total":          total,
+                "submitted":      submitted,
+                "graded":         graded,
+                "pending":        pending,
+                "completion_pct": pct,
+            }
+        )
+    return result
+
+
+def save_signature_image(file_bytes: bytes, filename: str, entity_type: str, entity_id: int) -> str:
+    """Save an uploaded signature image to assets/signatures/ and return the relative path.
+
+    entity_type: 'faculty' or 'subject'
+    entity_id: user_id or subject_id
+    """
+    import os
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+
+    sig_dir = os.path.join("assets", "signatures")
+    os.makedirs(sig_dir, exist_ok=True)
+
+    dest_filename = f"{entity_type}_{entity_id}{ext}"
+    dest_path = os.path.join(sig_dir, dest_filename)
+
+    with open(dest_path, "wb") as f:
+        f.write(file_bytes)
+
+    return dest_path
+
+
+def remove_signature_image(path: str | None) -> None:
+    """Safely delete a signature file from disk."""
+    import os
+    if path and os.path.isfile(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
